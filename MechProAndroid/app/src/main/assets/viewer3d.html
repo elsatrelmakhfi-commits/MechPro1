@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>MechPro 3D Viewer</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  body {
+    background: radial-gradient(circle at 50% 35%, #1e293b 0%, #0b1120 100%);
+    color: #f8fafc;
+    font-family: system-ui, -apple-system, sans-serif;
+    overflow: hidden;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  canvas { width: 100%; flex: 1; display: block; touch-action: none; }
+  .toolbar {
+    display: flex; gap: 6px; padding: 8px 10px;
+    background: rgba(15, 23, 42, 0.92);
+    border-top: 1px solid #334155;
+    justify-content: center; flex-wrap: wrap;
+  }
+  button {
+    background: #1e293b; color: #f8fafc; border: 1px solid #475569;
+    border-radius: 8px; padding: 6px 12px; font-size: 12px; font-weight: 600;
+    cursor: pointer;
+  }
+  button.active { background: #f59e0b; color: #0f172a; border-color: #f59e0b; }
+  .hud {
+    position: absolute; top: 8px; right: 10px; left: 10px;
+    display: flex; justify-content: space-between; pointer-events: none;
+    font-size: 11px; color: #94a3b8;
+  }
+  .badge {
+    background: rgba(15, 23, 42, 0.78); padding: 4px 8px;
+    border-radius: 6px; border: 1px solid #334155;
+  }
+  .legend {
+    position: absolute; bottom: 52px; right: 10px;
+    background: rgba(15, 23, 42, 0.82); border: 1px solid #334155;
+    border-radius: 8px; padding: 6px 8px; font-size: 10.5px;
+    pointer-events: none; max-width: 68%;
+  }
+  .leg-row { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
+</style>
+</head>
+<body>
+<div class="hud">
+  <div class="badge" id="partLabel">3D Interactive</div>
+  <div class="badge">اسحب بإصبعك للتدوير 360°</div>
+</div>
+<canvas id="c"></canvas>
+<div class="legend" id="legend"></div>
+<div class="toolbar">
+  <button id="btnExplode">عرض مفكك (Exploded)</button>
+  <button id="btnAuto" class="active">دوران تلقائي</button>
+  <button id="btnZoomIn">تكبير +</button>
+  <button id="btnZoomOut">تصغير −</button>
+  <button id="btnReset">إعادة ضبط</button>
+</div>
+
+<script>
+const params = new URLSearchParams(window.location.search);
+const partKey = params.get("part") || "bearing";
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const legendEl = document.getElementById("legend");
+const labelEl = document.getElementById("partLabel");
+
+let rotX = 0.45, rotY = 0.65, zoom = 1.0;
+let autoRotate = true, exploded = false, explodeVal = 0;
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = canvas.clientWidth * dpr;
+  canvas.height = canvas.clientHeight * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener("resize", resize);
+resize();
+
+// Geometry helpers producing quad faces {pts: [[x,y,z],...], color:[r,g,b], exp:[ex,ey,ez]}
+function addCylinder(faces, rOut, rIn, z0, z1, segs, color, exp=[0,0,0], ox=0, oy=0) {
+  for (let i = 0; i < segs; i++) {
+    const a0 = (i / segs) * Math.PI * 2;
+    const a1 = ((i + 1) / segs) * Math.PI * 2;
+    const c0 = Math.cos(a0), s0 = Math.sin(a0);
+    const c1 = Math.cos(a1), s1 = Math.sin(a1);
+    // Outer wall
+    faces.push({
+      pts: [[ox+rOut*c0, oy+rOut*s0, z0], [ox+rOut*c1, oy+rOut*s1, z0],
+            [ox+rOut*c1, oy+rOut*s1, z1], [ox+rOut*c0, oy+rOut*s0, z1]],
+      color, exp
+    });
+    // Front & Back rings
+    if (rIn > 0.01) {
+      faces.push({
+        pts: [[ox+rIn*c0, oy+rIn*s0, z1], [ox+rOut*c0, oy+rOut*s0, z1],
+              [ox+rOut*c1, oy+rOut*s1, z1], [ox+rIn*c1, oy+rIn*s1, z1]],
+        color, exp
+      });
+      faces.push({
+        pts: [[ox+rOut*c0, oy+rOut*s0, z0], [ox+rIn*c0, oy+rIn*s0, z0],
+              [ox+rIn*c1, oy+rIn*s1, z0], [ox+rOut*c1, oy+rOut*s1, z0]],
+        color, exp
+      });
+      // Inner wall
+      faces.push({
+        pts: [[ox+rIn*c1, oy+rIn*s1, z0], [ox+rIn*c0, oy+rIn*s0, z0],
+              [ox+rIn*c0, oy+rIn*s0, z1], [ox+rIn*c1, oy+rIn*s1, z1]],
+        color: color.map(v => Math.max(0, v - 25)), exp
+      });
+    } else {
+      faces.push({
+        pts: [[ox, oy, z1], [ox+rOut*c0, oy+rOut*s0, z1], [ox+rOut*c1, oy+rOut*s1, z1]],
+        color, exp
+      });
+      faces.push({
+        pts: [[ox, oy, z0], [ox+rOut*c1, oy+rOut*s1, z0], [ox+rOut*c0, oy+rOut*s0, z0]],
+        color, exp
+      });
+    }
+  }
+}
+
+function addBox(faces, cx, cy, cz, sx, sy, sz, color, exp=[0,0,0]) {
+  const x0=cx-sx/2, x1=cx+sx/2, y0=cy-sy/2, y1=cy+sy/2, z0=cz-sz/2, z1=cz+sz/2;
+  const quads = [
+    [[x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1]],
+    [[x1,y0,z0],[x0,y0,z0],[x0,y1,z0],[x1,y1,z0]],
+    [[x0,y1,z0],[x0,y1,z1],[x1,y1,z1],[x1,y1,z0]],
+    [[x0,y0,z1],[x0,y0,z0],[x1,y0,z0],[x1,y0,z1]],
+    [[x1,y0,z1],[x1,y0,z0],[x1,y1,z0],[x1,y1,z1]],
+    [[x0,y0,z0],[x0,y0,z1],[x0,y1,z1],[x0,y1,z0]]
+  ];
+  quads.forEach(pts => faces.push({ pts, color, exp }));
+}
+
+function addSphere(faces, cx, cy, cz, r, color, exp=[0,0,0]) {
+  const lat = 6, lon = 10;
+  for (let i = 0; i < lat; i++) {
+    const t0 = (i / lat) * Math.PI - Math.PI / 2;
+    const t1 = ((i + 1) / lat) * Math.PI - Math.PI / 2;
+    for (let j = 0; j < lon; j++) {
+      const p0 = (j / lon) * Math.PI * 2;
+      const p1 = ((j + 1) / lon) * Math.PI * 2;
+      const pt = (t, p) => [cx + r*Math.cos(t)*Math.cos(p), cy + r*Math.cos(t)*Math.sin(p), cz + r*Math.sin(t)];
+      faces.push({ pts: [pt(t0,p0), pt(t0,p1), pt(t1,p1), pt(t1,p0)], color, exp });
+    }
+  }
+}
+
+function addGear(faces, rPitch, rIn, z0, z1, teeth, color, exp=[0,0,0], ox=0, oy=0) {
+  addCylinder(faces, rPitch * 0.88, rIn, z0, z1, 20, color, exp, ox, oy);
+  const toothW = (Math.PI * 2 * rPitch) / (teeth * 2.4);
+  for (let i = 0; i < teeth; i++) {
+    const a = (i / teeth) * Math.PI * 2;
+    const tx = ox + Math.cos(a) * rPitch * 0.96;
+    const ty = oy + Math.sin(a) * rPitch * 0.96;
+    addBox(faces, tx, ty, (z0+z1)/2, toothW, toothW, (z1-z0)*0.96, color.map(v=>Math.min(255,v+18)), exp);
+  }
+}
+
+function buildPart(key) {
+  const faces = [];
+  let legend = [];
+  let title = "";
+
+  if (key === "bearing") {
+    title = "رولمان بلي 6205-2RS";
+    addCylinder(faces, 82, 66, -22, 22, 24, [148, 163, 184], [0, 0, -45]);
+    addCylinder(faces, 46, 30, -22, 22, 24, [203, 213, 225], [0, 0, 45]);
+    for (let i = 0; i < 9; i++) {
+      const a = (i / 9) * Math.PI * 2;
+      addSphere(faces, Math.cos(a)*56, Math.sin(a)*56, 0, 11.5, [245, 158, 11], [Math.cos(a)*16, Math.sin(a)*16, 0]);
+    }
+    addCylinder(faces, 65, 47, 19, 23, 20, [56, 189, 248], [0, 0, 82]);
+    addCylinder(faces, 65, 47, -23, -19, 20, [56, 189, 248], [0, 0, -82]);
+    legend = [
+      ["#94a3b8", "الحلقة الخارجية (Outer Ring)"],
+      ["#cbd5e1", "الحلقة الداخلية (Inner Ring)"],
+      ["#f59e0b", "الكرات المعدنية (Steel Balls)"],
+      ["#38bdf8", "أويل سيل كاوتش (2RS Seals)"]
+    ];
+  } else if (key === "mech_seal") {
+    title = "مانع تسرب ميكانيكي";
+    addCylinder(faces, 60, 32, -55, -35, 22, [148, 163, 184], [0, 0, -55]);
+    addCylinder(faces, 54, 34, -35, -24, 22, [56, 189, 248], [0, 0, -22]);
+    addCylinder(faces, 52, 34, -22, -8, 22, [30, 41, 59], [0, 0, 12]);
+    for (let i = 0; i < 6; i++) {
+      addCylinder(faces, 48, 41, -4 + i*10, 2 + i*10, 18, [245, 158, 11], [0, 0, 35 + i*5]);
+    }
+    addCylinder(faces, 54, 30, 56, 72, 20, [16, 185, 129], [0, 0, 72]);
+    legend = [
+      ["#38bdf8", "الوجه الثابت سيراميك/SiC"],
+      ["#334155", "الوجه الدوار كربون (Carbon Face)"],
+      ["#f59e0b", "الياي الحلزوني (Spring)"],
+      ["#10b981", "جلبة الدفع والـ O-Ring"]
+    ];
+  } else if (key === "solenoid") {
+    title = "صمام سولينويد 5/2";
+    addBox(faces, 0, 0, 0, 130, 52, 46, [148, 163, 184], [0, 0, 0]);
+    addBox(faces, -85, 0, 6, 44, 42, 54, [30, 64, 175], [-45, 0, 0]);
+    addCylinder(faces, 12, 0, -20, 20, 14, [245, 158, 11], [0, 48, 0], 0, 0);
+    for (let i = -1; i <= 1; i++) {
+      addCylinder(faces, 9, 5, 23, 35, 12, [56, 189, 248], [0, 0, 25], i*34, 0);
+    }
+    addBox(faces, 78, 0, 0, 26, 40, 36, [245, 158, 11], [40, 0, 0]);
+    legend = [
+      ["#94a3b8", "جسم الصمام الألومنيوم (Body)"],
+      ["#1e40af", "ملف السولينويد 24V DC (Coil)"],
+      ["#38bdf8", "منافذ الهواء P / A / B / R / S"],
+      ["#f59e0b", "قلب الصمام وغطاء الياي (Spool)"]
+    ];
+  } else if (key === "coupling") {
+    title = "كابلنج مرن بفكوك (Jaw)";
+    addCylinder(faces, 56, 22, -62, -26, 20, [148, 163, 184], [0, 0, -55]);
+    for (let i = 0; i < 3; i++) {
+      const a = (i / 3) * Math.PI * 2;
+      addBox(faces, Math.cos(a)*38, Math.sin(a)*38, -14, 18, 18, 24, [148, 163, 184], [0, 0, -55]);
+    }
+    addCylinder(faces, 54, 24, -14, 14, 18, [245, 158, 11], [0, 0, 0]);
+    addCylinder(faces, 56, 22, 26, 62, 20, [203, 213, 225], [0, 0, 55]);
+    for (let i = 0; i < 3; i++) {
+      const a = (i / 3) * Math.PI * 2 + Math.PI / 3;
+      addBox(faces, Math.cos(a)*38, Math.sin(a)*38, 14, 18, 18, 24, [203, 213, 225], [0, 0, 55]);
+    }
+    legend = [
+      ["#94a3b8", "الفك القائد (Driving Hub)"],
+      ["#f59e0b", "النجمة الكاوتش المرنة (Spider)"],
+      ["#cbd5e1", "الفك المنقاد (Driven Hub)"]
+    ];
+  } else if (key === "gearbox") {
+    title = "تروس جيربوكس حلزوني";
+    addCylinder(faces, 14, 0, -70, 70, 14, [148, 163, 184], [-35, 0, 0], -42, 0);
+    addGear(faces, 32, 14, -18, 18, 10, [245, 158, 11], [-35, 0, 0], -42, 0);
+    addCylinder(faces, 18, 0, -70, 70, 14, [203, 213, 225], [35, 0, 0], 40, 0);
+    addGear(faces, 52, 18, -18, 18, 16, [56, 189, 248], [35, 0, 0], 40, 0);
+    legend = [
+      ["#f59e0b", "ترس الدخول القائد (Pinion)"],
+      ["#38bdf8", "ترس الخروج المنقاد (Driven Gear)"],
+      ["#cbd5e1", "أعمدة الدخول والخروج (Shafts)"]
+    ];
+  } else if (key === "impeller") {
+    title = "دفاعة طلمبة طاردة مركزية";
+    addCylinder(faces, 78, 20, -18, -10, 24, [148, 163, 184], [0, 0, -40]);
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2;
+      addBox(faces, Math.cos(a)*46, Math.sin(a)*46, 2, 42, 10, 22, [245, 158, 11], [Math.cos(a)*14, Math.sin(a)*14, 0]);
+    }
+    addCylinder(faces, 76, 36, 12, 19, 24, [56, 189, 248], [0, 0, 48]);
+    addCylinder(faces, 20, 0, -45, 25, 16, [203, 213, 225], [0, 0, -60]);
+    legend = [
+      ["#94a3b8", "القرص الخلفي (Back Shroud)"],
+      ["#f59e0b", "ريش الدفاعة (Impeller Vanes)"],
+      ["#38bdf8", "القرص الأمامي وعين السحب"],
+      ["#cbd5e1", "محور التثبيت على العمود (Hub)"]
+    ];
+  } else if (key === "cylinder") {
+    title = "أسطوانة نيوماتيك ISO 15552";
+    addCylinder(faces, 42, 36, -65, 65, 20, [148, 163, 184], [0, 0, 0]);
+    addBox(faces, 0, 0, -74, 92, 92, 18, [56, 189, 248], [0, 0, -45]);
+    addBox(faces, 0, 0, 74, 92, 92, 18, [56, 189, 248], [0, 0, 45]);
+    addCylinder(faces, 35, 14, -12, 12, 18, [245, 158, 11], [0, 0, 25]);
+    addCylinder(faces, 14, 0, 0, 125, 14, [226, 232, 240], [0, 0, 55]);
+    legend = [
+      ["#94a3b8", "جسم الأسطوانة (Barrel)"],
+      ["#38bdf8", "الغطاء الأمامي والخلفي (End Caps)"],
+      ["#f59e0b", "المكبس وجوانات الهواء (Piston)"],
+      ["#e2e8f0", "عمود البستم الكروم (Piston Rod)"]
+    ];
+  } else {
+    title = "محبس كروي صناعي ستانلس";
+    addCylinder(faces, 42, 24, -68, -32, 18, [148, 163, 184], [0, 0, -42]);
+    addCylinder(faces, 42, 24, 32, 68, 18, [148, 163, 184], [0, 0, 42]);
+    addCylinder(faces, 48, 34, -30, 30, 18, [203, 213, 225], [0, 0, 0]);
+    addSphere(faces, 0, 0, 0, 31, [245, 158, 11], [0, -30, 0]);
+    addBox(faces, 0, -56, 0, 14, 36, 14, [56, 189, 248], [0, -55, 0]);
+    addBox(faces, 38, -76, 0, 86, 10, 14, [16, 185, 129], [0, -75, 0]);
+    legend = [
+      ["#cbd5e1", "جسم المحبس ستانلس SS316"],
+      ["#f59e0b", "الكرة الداخلية وكراسي PTFE"],
+      ["#38bdf8", "عمود التشغيل (Stem)"],
+      ["#10b981", "يد الفتح والغلق ربع لفة"]
+    ];
+  }
+
+  labelEl.textContent = title;
+  legendEl.innerHTML = legend.map(([c, t]) => `<div class="leg-row"><span class="dot" style="background:${c}"></span><span>${t}</span></div>`).join("");
+  return faces;
+}
+
+const modelFaces = buildPart(partKey);
+
+function rotatePt(p, rx, ry) {
+  let [x, y, z] = p;
+  const cy = Math.cos(ry), sy = Math.sin(ry);
+  let x1 = x * cy + z * sy;
+  let z1 = -x * sy + z * cy;
+  const cx = Math.cos(rx), sx = Math.sin(rx);
+  let y2 = y * cx - z1 * sx;
+  let z2 = y * sx + z1 * cx;
+  return [x1, y2, z2];
+}
+
+function render() {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  ctx.clearRect(0, 0, w, h);
+
+  if (autoRotate) rotY += 0.012;
+  const targetExp = exploded ? 1 : 0;
+  explodeVal += (targetExp - explodeVal) * 0.1;
+
+  const scale = Math.min(w, h) / 290 * zoom;
+  const cx = w / 2, cy = h / 2;
+  const light = [0.4, -0.6, 0.7];
+  const lLen = Math.hypot(...light);
+
+  const projected = [];
+  for (const f of modelFaces) {
+    const pts3d = f.pts.map(p => rotatePt([
+      p[0] + f.exp[0] * explodeVal,
+      p[1] + f.exp[1] * explodeVal,
+      p[2] + f.exp[2] * explodeVal
+    ], rotX, rotY));
+
+    const avgZ = pts3d.reduce((a, p) => a + p[2], 0) / pts3d.length;
+    const ux = pts3d[1][0] - pts3d[0][0], uy = pts3d[1][1] - pts3d[0][1], uz = pts3d[1][2] - pts3d[0][2];
+    const vx = pts3d[2][0] - pts3d[0][0], vy = pts3d[2][1] - pts3d[0][1], vz = pts3d[2][2] - pts3d[0][2];
+    const nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
+    const nLen = Math.hypot(nx, ny, nz) || 1;
+    const diff = Math.abs((nx*light[0] + ny*light[1] + nz*light[2]) / (nLen * lLen));
+    const shade = 0.32 + 0.68 * diff;
+
+    const pts2d = pts3d.map(p => {
+      const fov = 480 / (480 - p[2]);
+      return [cx + p[0] * scale * fov, cy + p[1] * scale * fov];
+    });
+    projected.push({ avgZ, pts2d, color: f.color, shade });
+  }
+
+  projected.sort((a, b) => a.avgZ - b.avgZ);
+
+  for (const p of projected) {
+    ctx.beginPath();
+    ctx.moveTo(p.pts2d[0][0], p.pts2d[0][1]);
+    for (let i = 1; i < p.pts2d.length; i++) ctx.lineTo(p.pts2d[i][0], p.pts2d[i][1]);
+    ctx.closePath();
+    const r = Math.min(255, Math.round(p.color[0] * p.shade));
+    const g = Math.min(255, Math.round(p.color[1] * p.shade));
+    const b = Math.min(255, Math.round(p.color[2] * p.shade));
+    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.fill();
+    ctx.strokeStyle = "rgba(15,23,42,0.22)";
+    ctx.lineWidth = 0.7;
+    ctx.stroke();
+  }
+
+  requestAnimationFrame(render);
+}
+render();
+
+// Touch & Mouse orbit
+let dragging = false, lx = 0, ly = 0;
+function startDrag(x, y) { dragging = true; lx = x; ly = y; autoRotate = false; document.getElementById("btnAuto").classList.remove("active"); }
+function moveDrag(x, y) {
+  if (!dragging) return;
+  rotY += (x - lx) * 0.012;
+  rotX += (y - ly) * 0.012;
+  lx = x; ly = y;
+}
+canvas.addEventListener("pointerdown", e => startDrag(e.clientX, e.clientY));
+window.addEventListener("pointermove", e => moveDrag(e.clientX, e.clientY));
+window.addEventListener("pointerup", () => dragging = false);
+
+document.getElementById("btnExplode").onclick = function() {
+  exploded = !exploded;
+  this.classList.toggle("active", exploded);
+};
+document.getElementById("btnAuto").onclick = function() {
+  autoRotate = !autoRotate;
+  this.classList.toggle("active", autoRotate);
+};
+document.getElementById("btnZoomIn").onclick = () => { zoom = Math.min(2.2, zoom + 0.2); };
+document.getElementById("btnZoomOut").onclick = () => { zoom = Math.max(0.5, zoom - 0.2); };
+document.getElementById("btnReset").onclick = () => { rotX = 0.45; rotY = 0.65; zoom = 1.0; exploded = false; document.getElementById("btnExplode").classList.remove("active"); };
+</script>
+</body>
+</html>
